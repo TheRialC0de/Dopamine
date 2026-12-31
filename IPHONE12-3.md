@@ -67,5 +67,6 @@ Sileo 2.5.1 needs two fixes to run root commands on a rootless iOS 27 install. T
 
 - `giveMeRoot` checks the app path on the sealed system volume. The bundled helper checks `/var/jb/Applications/Sileo.app/Sileo` instead (`scripts/patch-sileo-helper.c`).
 - The persona-based root spawn fails with EPERM. The bundled executable uses Sileo's own `giveMeRoot` fallback (`scripts/patch-sileo-persona.c`).
+- Both replacements are bundled as `.bin.zst` and decompressed on the device, so IPA signers that re-sign every Mach-O in the app bundle do not alter their signatures or entitlements.
 
 The app also installs the bundled `dhinakg-keyring` package for the ElleKit source, keeps an existing APT sources file, and makes Sileo's package-list cache owned by `mobile`.
