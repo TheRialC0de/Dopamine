@@ -13,6 +13,51 @@ jobs:
           ref: 4.x
           submodules: recursive
 
+      - name: Install build tools
+        run: |
+          set -e
+          brew install ldid-procursus dpkg libarchive make findutils coreutils gnu-sed openssl@3
+          {
+            echo "$(brew --prefix make)/libexec/gnubin"
+            echo "$(brew --prefix findutils)/libexec/gnubin"
+            echo "$(brew --prefix coreutils)/libexec/gnubin"
+            echo "$(brew --prefix gnu-sed)/libexec/gnubin"
+          } >> "$GITHUB_PATH"
+
+      - name: Install Theos
+        run: |
+          set -e
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+          curl -fsSL -o "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" \
+            https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz
+          tar -xf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Build trustcache
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/CRKatri/trustcache "$RUNNER_TEMP/trustcache"
+          cd "$RUNNER_TEMP/trustcache"
+          export CFLAGS="-I$(brew --prefix openssl@3)/include -arch arm64"
+          export LDFLAGS="-L$(brew --prefix openssl@3)/lib -arch arm64"
+          make -j"$(sysctl -n hw.logicalcpu)" OPENSSL=1
+          sudo cp trustcache /usr/local/bin/
+
+      - name: Download bootstraps
+        run: |
+          set -e
+          cd Application/Dopamine/Resources
+          bash download_bootstraps.sh
+
+      - name: Build BaseBin and Packages
+        run: |
+          set -e
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          make -C BaseBin -j"$(sysctl -n hw.logicalcpu)"
+          make -C Packages -j"$(sysctl -n hw.logicalcpu)"
+
       - name: Build Dopamine.app (unsigned)
         run: |
           set -e
