@@ -135,6 +135,16 @@
         total_bytes_read += bytes_read;
     }
 
+    if (ret != 0) {
+        ZSTD_freeDStream(dstream);
+        free(output_buffer);
+        free(input_buffer);
+        ZSTD_freeDCtx(dctx);
+        fclose(input_file);
+        fclose(output_file);
+        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to decompress input data: %s", ZSTD_getErrorName(ret)]}];
+    }
+
     // Clean up resources
     ZSTD_freeDStream(dstream);
     free(output_buffer);
