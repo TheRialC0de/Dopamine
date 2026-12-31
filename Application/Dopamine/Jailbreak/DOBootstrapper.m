@@ -645,15 +645,22 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     // rootless install that path is on the sealed system volume, so its
     // parent-process check cannot begin. The bundled helper changes only
     // that path; its parent validation and entitlements are preserved.
-    NSString *fixedPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"giveMeRoot-sileo-fixed.bin"];
-    NSError *error = nil;
-    if (![fileManager contentsEqualAtPath:helperPath andPath:fixedPath]) {
-        NSString *stagingPath = [helperPath stringByAppendingFormat:@".dopamine-%d", getpid()];
+    //
+    // Keep bundled executables compressed: IPA signers scan the app bundle
+    // for Mach-O magic and re-sign anything they find, which would replace
+    // the helper's signature and entitlements.
+    NSString *fixedPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"giveMeRoot-sileo-fixed.bin.zst"];
+    NSString *stagingPath = [helperPath stringByAppendingFormat:@".dopamine-%d", getpid()];
+    [fileManager removeItemAtPath:stagingPath error:nil];
+    NSError *error = [self decompressZstd:fixedPath toTar:stagingPath];
+    if (error) {
         [fileManager removeItemAtPath:stagingPath error:nil];
-        if (![fileManager copyItemAtPath:fixedPath toPath:stagingPath error:&error]) {
-            [fileManager removeItemAtPath:stagingPath error:nil];
-            return error;
-        }
+        return error;
+    }
+    if ([fileManager contentsEqualAtPath:helperPath andPath:stagingPath]) {
+        [fileManager removeItemAtPath:stagingPath error:nil];
+    }
+    else {
         if (set_sileo_file_permissions(stagingPath.fileSystemRepresentation, 04755) != 0) {
             int savedErrno = errno;
             [fileManager removeItemAtPath:stagingPath error:nil];
@@ -701,23 +708,27 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     // Sileo 2.5.1 uses a root persona on iOS 13+, but this build's persona
     // spawn fails with EPERM on iOS 27. These two instruction changes select
     // Sileo's existing giveMeRoot path for APT and other root commands.
-    NSString *fixedPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"sileo-persona-fixed.bin"];
-    NSError *error = nil;
+    // The replacement is stored compressed: IPA signers re-sign every file
+    // in the app bundle with Mach-O magic, so a raw binary resource would not
+    // survive signing with its expected hash or entitlements.
+    NSString *fixedPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"sileo-persona-fixed.bin.zst"];
     SileoBinaryState state = sileo_binary_state(sileoPath.fileSystemRepresentation);
     if (state == SileoBinaryUnknown) {
         [[DOUIManager sharedInstance] sendLog:@"Skipping unsupported Sileo executable" debug:YES];
         return nil;
     }
     if (state == SileoBinaryStock) {
-        if (sileo_binary_state(fixedPath.fileSystemRepresentation) != SileoBinaryPatched) {
-            return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising
-                                   userInfo:@{NSLocalizedDescriptionKey: @"Invalid bundled Sileo executable"}];
-        }
         NSString *stagingPath = [sileoPath stringByAppendingFormat:@".dopamine-%d", getpid()];
         [fileManager removeItemAtPath:stagingPath error:nil];
-        if (![fileManager copyItemAtPath:fixedPath toPath:stagingPath error:&error]) {
+        NSError *error = [self decompressZstd:fixedPath toTar:stagingPath];
+        if (error) {
             [fileManager removeItemAtPath:stagingPath error:nil];
             return error;
+        }
+        if (sileo_binary_state(stagingPath.fileSystemRepresentation) != SileoBinaryPatched) {
+            [fileManager removeItemAtPath:stagingPath error:nil];
+            return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising
+                                   userInfo:@{NSLocalizedDescriptionKey: @"Invalid bundled Sileo executable"}];
         }
         if (set_sileo_file_permissions(stagingPath.fileSystemRepresentation, 0755) != 0) {
             int savedErrno = errno;
