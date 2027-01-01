@@ -17,6 +17,9 @@ NS_ASSUME_NONNULL_BEGIN
     DOPreferenceManager *_preferenceManager;
     NSDictionary *_fallbackLocalizations;
     NSLock *_logLock;
+    int _durableLogFd;
+    BOOL _logCaptureStarted;
+    NSString *_documentsPath;
 }
 
 @property (nonatomic, readonly) NSString *bootlogoPath;
@@ -30,6 +33,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)sendLog:(NSString*)log debug:(BOOL)debug;
 - (void)completeJailbreak;
 - (void)startLogCapture;
+- (void)syncDurableLog;
+- (void)copyBaseBinDiagnostics;
 - (void)shareLogRecordFromView:(UIView *)sourceView;
 - (BOOL)isUpdateAvailable;
 - (BOOL)environmentUpdateAvailable;

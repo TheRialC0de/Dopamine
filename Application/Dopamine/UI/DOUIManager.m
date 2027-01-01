@@ -11,6 +11,34 @@
 #import "DOTheme.h"
 #import "NSString+Version.h"
 #import <pthread.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <errno.h>
+#import <stdio.h>
+#import <time.h>
+
+@interface DOUIManager ()
+- (void)openDurableLog;
+- (void)appendDurableLogLine:(NSString *)line;
+@end
+
+static void DOWriteAll(int fd, const void *buffer, size_t length)
+{
+    const uint8_t *bytes = (const uint8_t *)buffer;
+    size_t written = 0;
+    while (written < length) {
+        ssize_t n = write(fd, bytes + written, length - written);
+        if (n > 0) {
+            written += (size_t)n;
+        }
+        else if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        else {
+            break;
+        }
+    }
+}
 
 @implementation DOUIManager
 
@@ -27,12 +55,52 @@
 - (id)init
 {
     if (self = [super init]){
-        _bootlogoPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bootlogo.png"];
+        _documentsPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+        _bootlogoPath = [_documentsPath stringByAppendingPathComponent:@"bootlogo.png"];
         _preferenceManager = [DOPreferenceManager sharedManager];
         _logRecord = [NSMutableArray new];
         _logLock = [NSLock new];
+        _durableLogFd = -1;
+        _logCaptureStarted = NO;
+        [self openDurableLog];
     }
     return self;
+}
+
+- (void)openDurableLog
+{
+    [[NSFileManager defaultManager] createDirectoryAtPath:_documentsPath withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *logPath = [_documentsPath stringByAppendingPathComponent:@"dopamine-run.log"];
+    _durableLogFd = open(logPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (_durableLogFd < 0) return;
+
+    NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+    NSString *header = [NSString stringWithFormat:@"=== Dopamine run log started %@ pid=%d version=%@ ===\n",
+                        [NSDate date], getpid(), version];
+    NSData *headerData = [header dataUsingEncoding:NSUTF8StringEncoding];
+    if (headerData) {
+        DOWriteAll(_durableLogFd, headerData.bytes, headerData.length);
+    }
+    fsync(_durableLogFd);
+}
+
+- (void)appendDurableLogLine:(NSString *)line
+{
+    if (_durableLogFd < 0 || !line) return;
+
+    struct timespec ts = { 0 };
+    struct tm localTime = { 0 };
+    char timeBuf[48] = "0000-00-00 00:00:00";
+    long millis = 0;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+        localtime_r(&ts.tv_sec, &localTime);
+        strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", &localTime);
+        millis = ts.tv_nsec / 1000000;
+    }
+    NSString *stamped = [NSString stringWithFormat:@"[%s.%03ld] %@\n", timeBuf, millis, line];
+    NSData *data = [stamped dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    DOWriteAll(_durableLogFd, data.bytes, data.length);
 }
 
 - (BOOL)isUpdateAvailable
@@ -207,12 +275,18 @@
 
 - (void)sendLog:(NSString*)log debug:(BOOL)debug update:(BOOL)update
 {
-    if (!self.logView || !log)
+    if (!log)
         return;
 
     [_logLock lock];
 
+    [self appendDurableLogLine:log];
     [self.logRecord addObject:log];
+
+    if (!self.logView) {
+        [_logLock unlock];
+        return;
+    }
 
     BOOL isDebug = self.logView.class == DODebugLogView.class;
     if (debug && !isDebug) {
@@ -235,6 +309,42 @@
 - (void)sendLog:(NSString*)log debug:(BOOL)debug
 {
     [self sendLog:log debug:debug update:NO];
+}
+
+- (void)syncDurableLog
+{
+    [_logLock lock];
+    if (_durableLogFd >= 0) {
+        fsync(_durableLogFd);
+    }
+    [_logLock unlock];
+}
+
+- (void)copyBaseBinDiagnostics
+{
+    NSString *documentsPath = _documentsPath;
+    NSString *mobilePath = @"/var/jb/var/mobile";
+
+    NSArray<NSString *> *names = @[
+        @"dopamine-pmap",
+        @"dopamine-launchdhook",
+        @"dopamine-hookd",
+        @"dopamine-systemhook",
+    ];
+    NSMutableArray<NSString *> *copied = [NSMutableArray array];
+    for (NSString *name in names) {
+        NSString *source = [mobilePath stringByAppendingPathComponent:[name stringByAppendingString:@".log"]];
+        NSData *data = [NSData dataWithContentsOfFile:source];
+        if (!data) continue;
+        NSString *destination = [documentsPath stringByAppendingPathComponent:[name stringByAppendingString:@".log"]];
+        if ([data writeToFile:destination atomically:YES]) {
+            [copied addObject:name];
+        }
+    }
+    [self sendLog:[NSString stringWithFormat:@"DIAG COPY basebin logs: %@",
+                   copied.count ? [copied componentsJoinedByString:@","] : @"(none)"]
+            debug:YES];
+    [self syncDurableLog];
 }
 
 - (void)shareLogRecordFromView:(UIView *)sourceView
@@ -298,6 +408,12 @@
 
 - (void)startLogCapture
 {
+    if (_logCaptureStarted) return;
+    _logCaptureStarted = YES;
+
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+
     [self observeFileDescriptor:STDOUT_FILENO withCallback:^(char *line) {
         NSString *str = [NSString stringWithUTF8String:line];
         [self sendLog:str debug:YES];
