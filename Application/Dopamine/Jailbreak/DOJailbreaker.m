@@ -350,9 +350,15 @@ static BOOL LabCredCapture(uint64_t ucred, LabCredSnapshot *out)
                    gLabCredSnapshot.posix[LAB_CRED_FLAGS_OFFSET - LAB_CRED_POSIX_OFFSET],
                    (gLabCredSnapshot.posix[LAB_CRED_FLAGS_OFFSET - LAB_CRED_POSIX_OFFSET] & 2) != 0,
                    slot1, gLabCredSnapshot.hash);
+            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG CRED_SNAPSHOT ucred=%#llx label=%#llx flags=%#x slot1=%#llx hash=%#x",
+                                                   gLabCredSnapshot.ucred, gLabCredSnapshot.label,
+                                                   gLabCredSnapshot.posix[LAB_CRED_FLAGS_OFFSET - LAB_CRED_POSIX_OFFSET],
+                                                   slot1, gLabCredSnapshot.hash] debug:YES];
         }
         else {
             printf("CRED_SNAPSHOT unavailable ucred=%#llx layout_known=%d\n", ucred, LabCredLayoutKnown());
+            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG CRED_SNAPSHOT unavailable ucred=%#llx layout_known=%d",
+                                                   ucred, LabCredLayoutKnown()] debug:YES];
         }
     }
 
@@ -497,6 +503,7 @@ void *boomerang_server(struct boomerang_info *info)
     pid_t spawnedPid = 0;
     const char *jbctlPath = JBROOT_PATH("/basebin/jbctl");
     int spawnError = posix_spawn(&spawnedPid, jbctlPath, NULL, &attr, (char *const *)(const char *[]){ jbctlPath, "internal", "launchd_stash_port", NULL }, NULL);
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG injectLaunchdHook spawn jbctl stash_port rc=%d pid=%d", spawnError, spawnedPid] debug:YES];
     if (spawnError != 0) {
         return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Spawning jbctl failed with error code %d", spawnError]}];
     }
@@ -507,9 +514,11 @@ void *boomerang_server(struct boomerang_info *info)
             return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Waiting for jbctl failed"}];
         }
     } while (!WIFEXITED(status) && !WIFSIGNALED(status));
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG injectLaunchdHook jbctl stash_port status=%#x", status] debug:YES];
 
     // Inject launchdhook.dylib into launchd via opainject
     int r = exec_cmd(JBROOT_PATH("/basebin/opainject"), "1", JBROOT_PATH("/basebin/launchdhook.dylib"), NULL);
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG injectLaunchdHook opainject rc=%d", r] debug:YES];
     if (r != 0) {
         return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"opainject failed with error code %d", r]}];
     }
@@ -517,6 +526,8 @@ void *boomerang_server(struct boomerang_info *info)
     // Wait for everything to finish
     dispatch_semaphore_wait(info.boomerangDone, DISPATCH_TIME_FOREVER);
     mach_port_deallocate(mach_task_self(), serverPort);
+    [[DOUIManager sharedInstance] sendLog:@"DIAG injectLaunchdHook boomerang done" debug:YES];
+    [[DOUIManager sharedInstance] copyBaseBinDiagnostics];
 
     return nil;
 }
@@ -696,7 +707,11 @@ void *boomerang_server(struct boomerang_info *info)
         printf("CRED_RESTORE ucred=%#llx posix_writes=%u slot_writes=%u hash_before_restore=%#x hash_after=%#x hash_original=%#x %s\n",
                snap->ucred, posixWrites, slotWrites, now.hash, read ? after.hash : 0, snap->hash,
                same ? "MATCH" : "MISMATCH");
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG CRED_RESTORE ucred=%#llx posix_writes=%u slot_writes=%u hash_before=%#x hash_after=%#x hash_original=%#x %@",
+                                               snap->ucred, posixWrites, slotWrites, now.hash, read ? after.hash : 0, snap->hash,
+                                               same ? @"MATCH" : @"MISMATCH"] debug:YES];
         if (!same) {
+            [[DOUIManager sharedInstance] syncDurableLog];
             return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:@"Credential hash did not return to its original value"}];
         }
         return nil;
@@ -762,6 +777,8 @@ void *boomerang_server(struct boomerang_info *info)
     *errOut = [self elevatePrivileges];
 
     if (*errOut) return;
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG elevated uid=%d gid=%d", getuid(), getgid()] debug:YES];
+    [[DOUIManager sharedInstance] copyBaseBinDiagnostics];
     *errOut = [self showNonDefaultSystemApps];
     if (*errOut) {
         [self cleanUpPostExploitation];
@@ -814,11 +831,15 @@ void *boomerang_server(struct boomerang_info *info)
     }
 
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Initializing Environment") debug:NO];
+    [[DOUIManager sharedInstance] sendLog:@"DIAG injectLaunchdHook begin" debug:YES];
     *errOut = [self injectLaunchdHook];
     if (*errOut) {
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG injectLaunchdHook FAILED: %@", (*errOut).localizedDescription] debug:YES];
+        [[DOUIManager sharedInstance] copyBaseBinDiagnostics];
         [self cleanUpPostExploitation];
         return;
     }
+    [[DOUIManager sharedInstance] sendLog:@"DIAG injectLaunchdHook ok" debug:YES];
     
     // After the launchd hook is initialized, we need to make the app believe the device is jailbroken
     [[DOEnvironmentManager sharedManager] setJailbroken:YES withVersion:[NSString stringWithContentsOfFile:JBROOT_PATH(@"/basebin/.version") encoding:NSUTF8StringEncoding error:nil]];
@@ -843,7 +864,10 @@ void *boomerang_server(struct boomerang_info *info)
     // Unsandbox iconservicesagent so that app icons can work
     exec_cmd_trusted(JBROOT_PATH("/usr/bin/killall"), "-9", "iconservicesagent", NULL);
     
+    [[DOUIManager sharedInstance] sendLog:@"DIAG finalizeBootstrapIfNeeded begin" debug:YES];
     *errOut = [self finalizeBootstrapIfNeeded];
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG finalizeBootstrapIfNeeded result=%@", *errOut ? (*errOut).localizedDescription : @"ok"] debug:YES];
+    [[DOUIManager sharedInstance] copyBaseBinDiagnostics];
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -859,6 +883,9 @@ void *boomerang_server(struct boomerang_info *info)
         return;
     }
     *errOut = [self cleanUpPostExploitation];
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG runWithError complete cleanup=%@", *errOut ? (*errOut).localizedDescription : @"ok"] debug:YES];
+    [[DOUIManager sharedInstance] copyBaseBinDiagnostics];
+    [[DOUIManager sharedInstance] syncDurableLog];
 
 
     //printf("Starting launch daemons...\n");
@@ -874,7 +901,12 @@ void *boomerang_server(struct boomerang_info *info)
 - (void)finalize
 {
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Rebooting Userspace") debug:NO];
+    [[DOUIManager sharedInstance] sendLog:@"DIAG finalize begin" debug:YES];
+    [[DOUIManager sharedInstance] syncDurableLog];
     if (!gLabCredSnapshot.valid) {
+        [[DOUIManager sharedInstance] sendLog:@"DIAG finalize no credential snapshot; legacy reboot path" debug:YES];
+        [[DOUIManager sharedInstance] copyBaseBinDiagnostics];
+        [[DOUIManager sharedInstance] syncDurableLog];
         [[DOEnvironmentManager sharedManager] rebootUserspace];
         return;
     }
@@ -890,9 +922,12 @@ void *boomerang_server(struct boomerang_info *info)
     NSError *error = [self elevatePrivileges];
     if (error) {
         printf("FINALIZE elevate failed: %s\n", error.description.UTF8String);
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG FINALIZE elevate failed: %@", error.localizedDescription] debug:YES];
+        [[DOUIManager sharedInstance] syncDurableLog];
         [self cleanUpPostExploitation];
         return;
     }
+    [[DOUIManager sharedInstance] copyBaseBinDiagnostics];
 
     NSArray<NSString *> *labArguments = NSProcessInfo.processInfo.arguments;
     NSUInteger labPreIndex = [labArguments indexOfObject:@"--lab-pre-reboot-exec"];
@@ -908,6 +943,8 @@ void *boomerang_server(struct boomerang_info *info)
     int waitPipe[2] = { -1, -1 };
     if (pipe(waitPipe) != 0) {
         printf("FINALIZE pipe failed errno=%d\n", errno);
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG FINALIZE pipe failed errno=%d", errno] debug:YES];
+        [[DOUIManager sharedInstance] syncDurableLog];
         [self cleanUpPostExploitation];
         return;
     }
@@ -920,11 +957,16 @@ void *boomerang_server(struct boomerang_info *info)
     int spawnResult = posix_spawn(&pid, jbctlPath, &actions, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
     printf("FINALIZE spawn jbctl result=%d pid=%d uid=%d\n", spawnResult, pid, getuid());
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG FINALIZE spawn jbctl result=%d pid=%d uid=%d", spawnResult, pid, getuid()] debug:YES];
 
     error = [self cleanUpPostExploitation];
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG FINALIZE cleanup=%@", error ? error.localizedDescription : @"ok"] debug:YES];
     if (spawnResult != 0 || error) {
         printf("FINALIZE not rebooting: spawn=%d restore=%s\n", spawnResult,
                error ? error.localizedDescription.UTF8String : "ok");
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG FINALIZE not rebooting spawn=%d restore=%@", spawnResult,
+                                               error ? error.localizedDescription : @"ok"] debug:YES];
+        [[DOUIManager sharedInstance] syncDurableLog];
         if (spawnResult == 0) kill(pid, SIGKILL);
         close(waitPipe[0]);
         close(waitPipe[1]);
@@ -933,6 +975,9 @@ void *boomerang_server(struct boomerang_info *info)
 
     printf("FINALIZE credential restored, releasing jbctl\n");
     fflush(stdout);
+    [[DOUIManager sharedInstance] sendLog:@"DIAG FINALIZE credential restored, releasing jbctl" debug:YES];
+    [[DOUIManager sharedInstance] copyBaseBinDiagnostics];
+    [[DOUIManager sharedInstance] syncDurableLog];
     char go = 'w';
     write(waitPipe[1], &go, sizeof(go));
     close(waitPipe[0]);

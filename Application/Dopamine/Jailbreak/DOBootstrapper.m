@@ -132,6 +132,10 @@ struct hfs_mount_args {
 
 NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
 
+@interface DOBootstrapper ()
+- (void)syncDurableLogIfAvailable;
+@end
+
 @implementation DOBootstrapper
 
 - (instancetype)init
@@ -565,14 +569,19 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
 
 - (int)installPackage:(NSString *)packagePath
 {
+    int installResult;
     if (getuid() == 0) {
-        return exec_cmd_trusted(JBROOT_PATH("/usr/bin/dpkg"), "-i", packagePath.fileSystemRepresentation, NULL);
+        installResult = exec_cmd_trusted(JBROOT_PATH("/usr/bin/dpkg"), "-i", packagePath.fileSystemRepresentation, NULL);
     }
     else {
         // idk why but waitpid sometimes fails and this returns -1, so we just ignore the return value
         exec_cmd(JBROOT_PATH("/basebin/jbctl"), "internal", "install_pkg", packagePath.fileSystemRepresentation, NULL);
-        return 0;
+        installResult = 0;
     }
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG install_package %@ rc=%d",
+                                            packagePath.lastPathComponent, installResult] debug:YES];
+    [self syncDurableLogIfAvailable];
+    return installResult;
 }
 
 - (int)uninstallPackageWithIdentifier:(NSString *)identifier
@@ -625,21 +634,42 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     return [installedVersion numericalVersionRepresentation] < [bundledVersion numericalVersionRepresentation];
 }
 
+- (void)syncDurableLogIfAvailable
+{
+    [[DOUIManager sharedInstance] syncDurableLog];
+}
+
 - (NSError *)repairSileo
 {
+    NSString *version = [self installedVersionForPackageWithIdentifier:@"org.coolstar.sileo"];
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG repairSileo start installedVersion=%@", version ?: @"(none)"] debug:YES];
     NSError *error = [self repairSileoRootHelper];
-    if (error) return error;
-    return [self repairSileoExecutable];
+    if (error) {
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG repairSileo root-helper FAILED: %@", error.localizedDescription] debug:YES];
+        [self syncDurableLogIfAvailable];
+        return error;
+    }
+    error = [self repairSileoExecutable];
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG repairSileo result=%@", error ? error.localizedDescription : @"ok"] debug:YES];
+    [self syncDurableLogIfAvailable];
+    return error;
 }
 
 - (NSError *)repairSileoRootHelper
 {
     // The replacement is built for this exact helper layout. Leave later
     // Sileo versions to their own package scripts.
-    if (![[self installedVersionForPackageWithIdentifier:@"org.coolstar.sileo"] isEqualToString:@"2.5.1"]) return nil;
+    NSString *version = [self installedVersionForPackageWithIdentifier:@"org.coolstar.sileo"];
+    if (![version isEqualToString:@"2.5.1"]) {
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG repairSileoRootHelper skipped version=%@", version ?: @"(none)"] debug:YES];
+        return nil;
+    }
     NSString *helperPath = JBROOT_PATH(@"/Applications/Sileo.app/giveMeRoot");
     NSFileManager *fileManager = [NSFileManager defaultManager];
-    if (![fileManager fileExistsAtPath:helperPath]) return nil;
+    if (![fileManager fileExistsAtPath:helperPath]) {
+        [[DOUIManager sharedInstance] sendLog:@"DIAG repairSileoRootHelper missing giveMeRoot" debug:YES];
+        return nil;
+    }
 
     // Sileo 2.5.1 checks /Applications/Sileo.app/Sileo in giveMeRoot. On a
     // rootless install that path is on the sealed system volume, so its
@@ -658,9 +688,11 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
         return error;
     }
     if ([fileManager contentsEqualAtPath:helperPath andPath:stagingPath]) {
+        [[DOUIManager sharedInstance] sendLog:@"DIAG repairSileoRootHelper already patched" debug:YES];
         [fileManager removeItemAtPath:stagingPath error:nil];
     }
     else {
+        [[DOUIManager sharedInstance] sendLog:@"DIAG repairSileoRootHelper replacing helper" debug:YES];
         if (set_sileo_file_permissions(stagingPath.fileSystemRepresentation, 04755) != 0) {
             int savedErrno = errno;
             [fileManager removeItemAtPath:stagingPath error:nil];
@@ -690,6 +722,7 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     }
     int trustResult = count == 1 ? jb_trustcache_add_cdhashes(cdhashes, 1) : 0;
     free(cdhashes);
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG repairSileoRootHelper untrusted_hashes=%u trustResult=%d", count, trustResult] debug:YES];
     if (trustResult != 0) {
         return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising
                                userInfo:@{NSLocalizedDescriptionKey:
@@ -700,10 +733,17 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
 
 - (NSError *)repairSileoExecutable
 {
-    if (![[self installedVersionForPackageWithIdentifier:@"org.coolstar.sileo"] isEqualToString:@"2.5.1"]) return nil;
+    NSString *version = [self installedVersionForPackageWithIdentifier:@"org.coolstar.sileo"];
+    if (![version isEqualToString:@"2.5.1"]) {
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG repairSileoExecutable skipped version=%@", version ?: @"(none)"] debug:YES];
+        return nil;
+    }
     NSString *sileoPath = JBROOT_PATH(@"/Applications/Sileo.app/Sileo");
     NSFileManager *fileManager = [NSFileManager defaultManager];
-    if (![fileManager fileExistsAtPath:sileoPath]) return nil;
+    if (![fileManager fileExistsAtPath:sileoPath]) {
+        [[DOUIManager sharedInstance] sendLog:@"DIAG repairSileoExecutable missing Sileo executable" debug:YES];
+        return nil;
+    }
 
     // Sileo 2.5.1 uses a root persona on iOS 13+, but this build's persona
     // spawn fails with EPERM on iOS 27. These two instruction changes select
@@ -713,11 +753,13 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     // survive signing with its expected hash or entitlements.
     NSString *fixedPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"sileo-persona-fixed.bin.zst"];
     SileoBinaryState state = sileo_binary_state(sileoPath.fileSystemRepresentation);
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG repairSileoExecutable state=%ld", (long)state] debug:YES];
     if (state == SileoBinaryUnknown) {
         [[DOUIManager sharedInstance] sendLog:@"Skipping unsupported Sileo executable" debug:YES];
         return nil;
     }
     if (state == SileoBinaryStock) {
+        [[DOUIManager sharedInstance] sendLog:@"DIAG repairSileoExecutable replacing stock binary" debug:YES];
         NSString *stagingPath = [sileoPath stringByAppendingFormat:@".dopamine-%d", getpid()];
         [fileManager removeItemAtPath:stagingPath error:nil];
         NSError *error = [self decompressZstd:fixedPath toTar:stagingPath];
@@ -758,6 +800,7 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     }
     int trustResult = count == 1 ? jb_trustcache_add_cdhashes(cdhashes, 1) : 0;
     free(cdhashes);
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG repairSileoExecutable untrusted_hashes=%u trustResult=%d", count, trustResult] debug:YES];
     if (trustResult != 0) {
         return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising
                                userInfo:@{NSLocalizedDescriptionKey: @"Failed trusting Sileo executable"}];
@@ -768,15 +811,25 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
 - (NSError *)finalizeBootstrap
 {
     // Initial setup on first jailbreak
-    if ([[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/prep_bootstrap.sh")]) {
+    BOOL prepBootstrapExists = [[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/prep_bootstrap.sh")];
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG finalizeBootstrap prep_bootstrap_exists=%d", prepBootstrapExists] debug:YES];
+    if (prepBootstrapExists) {
         [[DOUIManager sharedInstance] sendLog:@"Finalizing Bootstrap" debug:NO];
         int r = exec_cmd_trusted(JBROOT_PATH("/bin/sh"), JBROOT_PATH("/prep_bootstrap.sh"), NULL);
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG prep_bootstrap.sh rc=%d", r] debug:YES];
+        [self syncDurableLogIfAvailable];
         if (r != 0) {
             return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"prep_bootstrap.sh returned %d\n", r]}];
         }
         
         NSError *error = [self installPackageManagers];
-        if (error) return error;
+        if (error) {
+            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG installPackageManagers FAILED: %@", error.localizedDescription] debug:YES];
+            [self syncDurableLogIfAvailable];
+            return error;
+        }
+        [[DOUIManager sharedInstance] sendLog:@"DIAG installPackageManagers ok" debug:YES];
+        [self syncDurableLogIfAvailable];
     }
 
     NSError *sileoError = [self repairSileo];
@@ -833,6 +886,9 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
         shouldInstallLaunchctl = [self shouldInstallPackage:@"launchctl"];
     }
     
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"DIAG bundled_packages launchctl=%d libroot=%d libkrw=%d basebinLink=%d keyring_installed=%d",
+                                            shouldInstallLaunchctl, shouldInstallLibroot, shouldInstallLibkrw, shouldInstallBasebinLink,
+                                            [self installedVersionForPackageWithIdentifier:@"dhinakg-keyring"] != nil] debug:YES];
     if (shouldInstallLibroot || shouldInstallLibkrw || shouldInstallBasebinLink || shouldInstallLaunchctl) {
         [[DOUIManager sharedInstance] sendLog:@"Updating Bundled Packages" debug:NO];
 
