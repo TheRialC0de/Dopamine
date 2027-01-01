@@ -4,14 +4,37 @@
 #include "crashreporter.h"
 #include "update.h"
 #include <libjailbreak/util.h>
+#include <libjailbreak/diaglog.h>
 #include <substrate.h>
 #include <mach-o/dyld.h>
 #include <sys/param.h>
 #include <sys/mount.h>
 #include <litehook.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include "jbserver/jbserver_local.h"
 #include "hookd_provider.h"
 extern char **environ;
+
+static _Atomic int gSpawnHookLogCount = 0;
+
+static bool spawn_path_is_interesting(const char *path)
+{
+	if (!path) return false;
+	return strstr(path, "Sileo") != NULL ||
+		strstr(path, "Zebra") != NULL ||
+		strstr(path, "xpcproxy") != NULL ||
+		strstr(path, "SpringBoard") != NULL ||
+		strstr(path, "dopamine") != NULL ||
+		strstr(path, "Dopamine") != NULL ||
+		strstr(path, "hookd") != NULL;
+}
+
+static bool spawn_should_log(const char *path)
+{
+	int n = atomic_fetch_add(&gSpawnHookLogCount, 1);
+	return n < 200 || spawn_path_is_interesting(path);
+}
 
 void abort_with_reason(uint32_t reason_namespace, uint64_t reason_code, const char *reason_string, uint64_t reason_flags);
 
@@ -28,6 +51,7 @@ void free_boot_logo(void);
 void early_boot_done(void)
 {
 	gInEarlyBoot = false;
+	jbdiag_log("dopamine-launchdhook", "early_boot_done: launchd xpcproxy reached, child injection enabled");
 }
 
 void ensure_fakelib_mounted(void)
@@ -69,6 +93,13 @@ int __posix_spawn_hook(pid_t *restrict pid, const char *restrict path,
 					   char *const argv[restrict],
 					   char *const envp[restrict])
 {
+	bool shouldLog = spawn_should_log(path);
+	if (shouldLog) {
+		const char *arg1 = (argv && argv[1]) ? argv[1] : "";
+		jbdiag_log("dopamine-launchdhook", "posix_spawn hook entry path=%s arg1=%s earlyBoot=%d",
+			path ? path : "(null)", arg1, gInEarlyBoot);
+	}
+
 	if (path) {
 		char executablePath[1024];
 		uint32_t bufsize = sizeof(executablePath);
@@ -80,6 +111,7 @@ int __posix_spawn_hook(pid_t *restrict pid, const char *restrict path,
 
 			// We are back in "early boot" for the remainder of this launchd instance
 			// Mainly so we don't lock up while spawning boomerang
+			jbdiag_log("dopamine-launchdhook", "posix_spawn hook userspace reboot path=%s", path);
 			gInEarlyBoot = true;
 
 			hookd_provider_teardown();
@@ -171,7 +203,12 @@ int __posix_spawn_hook(pid_t *restrict pid, const char *restrict path,
 			early_boot_done();
 		}
 		else {
-			return __posix_spawn_orig_wrapper(pid, path, desc, argv, envp);
+			int earlyResult = __posix_spawn_orig_wrapper(pid, path, desc, argv, envp);
+			if (shouldLog) {
+				jbdiag_log("dopamine-launchdhook", "posix_spawn early-boot bypass path=%s result=%d child=%d",
+					path, earlyResult, (pid && earlyResult == 0) ? *pid : -1);
+			}
+			return earlyResult;
 		}
 	}
 
@@ -189,10 +226,22 @@ int __posix_spawn_hook(pid_t *restrict pid, const char *restrict path,
 		}
 	}
 
-	return posix_spawn_hook_shared(pid, path, desc, argv, envp, __posix_spawn_orig_wrapper, systemwide_trust_file_by_path, platform_set_process_debugged, jbsetting(jetsamMultiplier));
+	int spawnResult = posix_spawn_hook_shared(pid, path, desc, argv, envp, __posix_spawn_orig_wrapper, systemwide_trust_file_by_path, platform_set_process_debugged, jbsetting(jetsamMultiplier));
+	if (shouldLog || spawnResult != 0) {
+		jbdiag_log("dopamine-launchdhook", "posix_spawn hook shared path=%s result=%d child=%d",
+			path ? path : "(null)", spawnResult, (pid && spawnResult == 0) ? *pid : -1);
+	}
+	return spawnResult;
 }
 
 void initSpawnHooks(void)
 {
-	litehook_hook_function(__posix_spawn, __posix_spawn_hook);
+	uint32_t before[4] = { 0 }, after[4] = { 0 };
+	memcpy(before, (const void *)__posix_spawn, sizeof(before));
+	kern_return_t kr = litehook_hook_function(__posix_spawn, __posix_spawn_hook);
+	memcpy(after, (const void *)__posix_spawn, sizeof(after));
+	jbdiag_log("dopamine-launchdhook",
+		"initSpawnHooks hook __posix_spawn=%p -> %p result=%d before=%08x %08x %08x %08x after=%08x %08x %08x %08x",
+		(void *)__posix_spawn, (void *)__posix_spawn_hook, kr,
+		before[0], before[1], before[2], before[3], after[0], after[1], after[2], after[3]);
 }

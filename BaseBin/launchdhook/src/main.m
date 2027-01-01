@@ -13,6 +13,7 @@
 #include <sys/param.h>
 #include <sys/mount.h>
 #include <kern_memorystatus.h>
+#include <libjailbreak/diaglog.h>
 
 #import "hookd_provider.h"
 #import <libjailbreak/hookd.h>
@@ -98,6 +99,8 @@ __attribute__((constructor)) static void initializer(void)
 		}
 	}
 
+	jbdiag_log("dopamine-launchdhook", "initializer start root=%s", gSystemInfo.jailbreakInfo.rootPath ?: "(null)");
+
 	// If we performed a jbupdate before the userspace reboot, these vars will be set
 	// In that case, we want to run finalizers
 	const char *jbupdatePrevVersion = getenv("JBUPDATE_PREV_VERSION");
@@ -132,7 +135,11 @@ __attribute__((constructor)) static void initializer(void)
 		firstLoad = true;
 	}
 
+	jbdiag_log("dopamine-launchdhook", "state firstLoad=%d earlyBoot=%d DOPAMINE_INITIALIZED=%s",
+		firstLoad, gInEarlyBoot, getenv("DOPAMINE_INITIALIZED") ?: "(null)");
+
 	int err = boomerang_recoverPrimitives(firstLoad, true);
+	jbdiag_log("dopamine-launchdhook", "boomerang_recoverPrimitives(firstLoad=%d) returned %d", firstLoad, err);
 	if (err != 0) {
 		char msg[1000];
 		snprintf(msg, 1000, "Dopamine: Failed to recover primitives (error %d), cannot continue.", err);
@@ -146,24 +153,34 @@ __attribute__((constructor)) static void initializer(void)
 		unsetenv("JBUPDATE_NEW_VERSION");
 	}
 
-	cs_allow_invalid(proc_self(), false);
+	int csResult = cs_allow_invalid(proc_self(), false);
+	jbdiag_log("dopamine-launchdhook", "cs_allow_invalid(self) returned %d", csResult);
 
 	if (__builtin_available(iOS 19.0, *)) {
 		// On iOS 26+, hooks have to be applied through hookd
 		hookd_provider_init();
 		litehook_hook_memory = litehook_hook_memory_hookd;
-		litehook_hook_function(mach_vm_protect, mach_vm_protect_fixed);
+		kern_return_t vmProtectHookResult = litehook_hook_function(mach_vm_protect, mach_vm_protect_fixed);
+		jbdiag_log("dopamine-launchdhook", "hook mach_vm_protect -> %p result=%d", mach_vm_protect_fixed, vmProtectHookResult);
 		init_hookd_external_support();
+		jbdiag_log("dopamine-launchdhook", "hookd provider and external support initialized");
 	}
 
+	jbdiag_log("dopamine-launchdhook", "initializing hooks XPC/daemon/spawn/IPC/jetsam");
 	initXPCHooks();
+	jbdiag_log("dopamine-launchdhook", "initXPCHooks done");
 	initDaemonHooks();
+	jbdiag_log("dopamine-launchdhook", "initDaemonHooks done");
 	initSpawnHooks();
+	jbdiag_log("dopamine-launchdhook", "initSpawnHooks done");
 	initIPCHooks();
+	jbdiag_log("dopamine-launchdhook", "initIPCHooks done");
 	initJetsamHook();
+	jbdiag_log("dopamine-launchdhook", "initJetsamHook done");
 
 	sysctlbyname_orig = sysctlbyname;
 	litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)sysctlbyname, (void *)sysctlbyname_hook, NULL);
+	jbdiag_log("dopamine-launchdhook", "initializer hooks complete");
 
 	if (getenv("DOPAMINE_IS_HIDDEN") != 0) {
 		// If the jailbreak is currently hidden, fakelib had to be mounted again before the userspace reboot

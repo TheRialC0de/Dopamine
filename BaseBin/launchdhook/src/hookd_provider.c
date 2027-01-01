@@ -3,9 +3,11 @@
 #include <libjailbreak/libjailbreak.h>
 #include <libjailbreak/hookd.h>
 #include <libjailbreak/inline_svc.h>
+#include <libjailbreak/diaglog.h>
 #include <spawn.h>
 #include <signal.h>
 #include <errno.h>
+#include <stddef.h>
 
 pid_t gHookdPid = -1;
 mach_port_t gHookdPort = MACH_PORT_NULL;
@@ -28,6 +30,7 @@ int hookd_start(pid_t *pid, mach_port_t *machPort)
 
 	const char *path = JBROOT_PATH("/basebin/hookd");
 	int r = posix_spawn(pid, path, NULL, &attr, (char *[]){ (char *)path, NULL }, (char *const *)envp);
+	jbdiag_log("dopamine-launchdhook", "hookd_start posix_spawn(%s) result=%d pid=%d", path, r, (r == 0 && pid) ? *pid : -1);
 	if (r != 0) {
 		return r;
 	}
@@ -35,6 +38,7 @@ int hookd_start(pid_t *pid, mach_port_t *machPort)
 	mach_msg_header_t hdr = { 0 };
 	hdr.msgh_size = sizeof(hdr) + MAX_TRAILER_SIZE;
 	kern_return_t kr = mach_msg(&hdr, MACH_RCV_MSG, 0, hdr.msgh_size, checkinPort, 0, 0);
+	jbdiag_log("dopamine-launchdhook", "hookd_start mach_msg receive checkin kr=%d remote_port=%u", kr, hdr.msgh_remote_port);
 	if (kr != KERN_SUCCESS) {
 		return kr;
 	}
@@ -58,7 +62,9 @@ static int launchd_hookd_send_msg(struct hookd_mach_msg *msg, struct hookd_mach_
 	}	
 
 	if (wpr != 0) {
+		jbdiag_log("dopamine-launchdhook", "hookd_provider starting hookd (wpr=%d previous_pid=%d)", wpr, gHookdPid);
 		int sr = hookd_start(&gHookdPid, &gHookdPort);
+		jbdiag_log("dopamine-launchdhook", "hookd_start returned %d pid=%d port=%u", sr, gHookdPid, gHookdPort);
 		if (sr != 0) return sr;
 	}
 
@@ -70,11 +76,25 @@ static int launchd_hookd_send_msg(struct hookd_mach_msg *msg, struct hookd_mach_
 	msg->hdr.msgh_voucher_port = 0;
 	msg->hdr.msgh_id           = 0x40000000;
 
+	uint32_t requestHookBytes = msg->fixupsStartOff - msg->hooksStartOff;
+	uint32_t requestFixupBytes = msg->hdr.msgh_size - offsetof(struct hookd_mach_msg, data) - msg->fixupsStartOff;
+	jbdiag_log("dopamine-launchdhook",
+		"hookd_provider send clientPid=%d taskPort=%u hooksBytes=%u fixupsBytes=%u msgSize=%u",
+		msg->clientPid, msg->taskPortInClient, requestHookBytes, requestFixupBytes, msg->hdr.msgh_size);
+
 	kern_return_t kr = mach_msg(&msg->hdr, MACH_SEND_MSG, msg->hdr.msgh_size, 0, 0, 0, 0);
-	if (kr != KERN_SUCCESS) return kr;
+	if (kr != KERN_SUCCESS) {
+		jbdiag_log("dopamine-launchdhook", "hookd_provider send mach_msg failed kr=%d", kr);
+		return kr;
+	}
 	
 	kr = mach_msg(&reply->hdr, MACH_RCV_MSG, 0, reply->hdr.msgh_size, replyPort, 0, 0);
-	if (kr != KERN_SUCCESS) return kr;
+	if (kr != KERN_SUCCESS) {
+		jbdiag_log("dopamine-launchdhook", "hookd_provider receive mach_msg failed kr=%d", kr);
+		return kr;
+	}
+	jbdiag_log("dopamine-launchdhook", "hookd_provider reply msgSize=%u hookResults=%llu fixupResults=%llu",
+		reply->hdr.msgh_size, (unsigned long long)reply->hookResultsCount, (unsigned long long)reply->fixupResultsCount);
 
 	mach_msg_destroy(&reply->hdr);
 	return 0;
@@ -83,10 +103,12 @@ static int launchd_hookd_send_msg(struct hookd_mach_msg *msg, struct hookd_mach_
 void hookd_provider_init(void)
 {
 	hookd_send_msg = launchd_hookd_send_msg;
+	jbdiag_log("dopamine-launchdhook", "hookd_provider_init using launchd_hookd_send_msg");
 }
 
 void hookd_provider_teardown(void)
 {
+	jbdiag_log("dopamine-launchdhook", "hookd_provider_teardown pid=%d", gHookdPid);
 	hookd_send_msg = NULL;
 	if (gHookdPid != -1) {
 		int status = 0;
