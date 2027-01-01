@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)sendLog:(NSString*)log debug:(BOOL)debug update:(BOOL)update;
 - (void)sendLog:(NSString*)log debug:(BOOL)debug;
+- (void)syncDurableLog;
+- (void)copyBaseBinDiagnostics;
 
 - (NSArray *)enabledPackageManagers;
 - (id)renderBootLogo;

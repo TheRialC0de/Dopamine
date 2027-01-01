@@ -27,6 +27,14 @@
 	[self sendLog:log debug:debug update:NO];
 }
 
+- (void)syncDurableLog
+{
+}
+
+- (void)copyBaseBinDiagnostics
+{
+}
+
 - (NSArray *)enabledPackageManagers
 {
 	return nil;
