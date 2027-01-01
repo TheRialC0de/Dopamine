@@ -4,6 +4,7 @@
 #include "info.h"
 #include "util.h"
 #include "codesign.h"
+#include "diaglog.h"
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
 
@@ -298,13 +299,37 @@ void kauth_cred_drop(uint64_t ucred)
 
 int pmap_cs_allow_invalid(uint64_t pmap)
 {
-	if (!host_is_arm64e()) return -1;
+	if (!host_is_arm64e()) {
+		jbdiag_log("dopamine-pmap", "pmap_cs_allow_invalid pmap=%#llx skipped: not arm64e", pmap);
+		return -1;
+	}
 	if (koffsetof(pmap, txm_address_space)) {
 		uint64_t txm_address_space = kread_ptr(pmap + koffsetof(pmap, txm_address_space));
-		kwrite8(txm_address_space + koffsetof(TXMAddressSpace, allowsInvalidCode), true);
+		uint32_t allowOff = koffsetof(TXMAddressSpace, allowsInvalidCode);
+		uint8_t before = 0xff;
+		int writeResult = -1;
+		uint8_t after = 0xff;
+		if (txm_address_space) {
+			before = kread8(txm_address_space + allowOff);
+			writeResult = kwrite8(txm_address_space + allowOff, true);
+			after = kread8(txm_address_space + allowOff);
+		}
+		jbdiag_log("dopamine-pmap",
+			"pmap_cs_allow_invalid pmap=%#llx pmap_off=%#x txm_as=%#llx allowsInvalidCode_off=%#x before=%#x write_ret=%d after=%#x",
+			pmap, koffsetof(pmap, txm_address_space), txm_address_space,
+			allowOff, before, writeResult, after);
 	}
 	else if (koffsetof(pmap, wx_allowed)) {
-		kwrite8(pmap + koffsetof(pmap, wx_allowed), true);
+		uint32_t wxOff = koffsetof(pmap, wx_allowed);
+		uint8_t before = kread8(pmap + wxOff);
+		int writeResult = kwrite8(pmap + wxOff, true);
+		uint8_t after = kread8(pmap + wxOff);
+		jbdiag_log("dopamine-pmap",
+			"pmap_cs_allow_invalid pmap=%#llx wx_allowed_off=%#x before=%#x write_ret=%d after=%#x",
+			pmap, wxOff, before, writeResult, after);
+	}
+	else {
+		jbdiag_log("dopamine-pmap", "pmap_cs_allow_invalid pmap=%#llx no txm_address_space/wx_allowed offset", pmap);
 	}
 	return 0;
 }
@@ -318,6 +343,11 @@ int cs_allow_invalid(uint64_t proc, bool emulateFully)
 			if (vm_map) {
 				uint64_t pmap = kread_ptr(vm_map + koffsetof(vm_map, pmap));
 				if (pmap) {
+					bool rawLayoutKnown = true;
+					if (__builtin_available(iOS 27.0, *)) rawLayoutKnown = false;
+					jbdiag_log("dopamine-pmap",
+						"cs_allow_invalid proc=%#llx emulate=%d task=%#llx vm_map=%#llx pmap=%#llx arm64e=%d ios27_raw_layout_known=%d",
+						proc, emulateFully, task, vm_map, pmap, host_is_arm64e(), rawLayoutKnown);
 					// For non-pmap_cs (arm64) devices, this should always be emulated.
 					if (emulateFully || !host_is_arm64e()) {
 						// Fugu15 Rootful
@@ -335,8 +365,6 @@ int cs_allow_invalid(uint64_t proc, bool emulateFully)
 						// app that went through this path died at launch with
 						// mmap failing (errno 12), so they stay off there
 						// until the layout is confirmed.
-						bool rawLayoutKnown = true;
-						if (__builtin_available(iOS 27.0, *)) rawLayoutKnown = false;
 						if (rawLayoutKnown) {
 						task_set_memory_ownership_transfer(task, true);
 						vm_map_flags flags = { 0 };
@@ -349,8 +377,20 @@ int cs_allow_invalid(uint64_t proc, bool emulateFully)
 					// For pmap_cs (arm64e) devices, this is enough to get unsigned code to run
 					pmap_cs_allow_invalid(pmap);
 				}
+				else {
+					jbdiag_log("dopamine-pmap", "cs_allow_invalid proc=%#llx task=%#llx vm_map=%#llx pmap is NULL", proc, task, vm_map);
+				}
+			}
+			else {
+				jbdiag_log("dopamine-pmap", "cs_allow_invalid proc=%#llx task=%#llx vm_map is NULL", proc, task);
 			}
 		}
+		else {
+			jbdiag_log("dopamine-pmap", "cs_allow_invalid proc=%#llx task is NULL", proc);
+		}
+	}
+	else {
+		jbdiag_log("dopamine-pmap", "cs_allow_invalid proc is NULL emulate=%d", emulateFully);
 	}
 	return 0;
 }
