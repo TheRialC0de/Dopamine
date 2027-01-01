@@ -12,6 +12,8 @@
 #include <libjailbreak/codesign.h>
 #include <libjailbreak/jbroot.h>
 #include <libjailbreak/hookd.h>
+#include <libjailbreak/diaglog.h>
+#include <stdatomic.h>
 #include "../dyldhook/src/dyld_jbinfo.h"
 #include "common/hookd_external.h"
 #include <choma/CSBlob.h>
@@ -352,21 +354,62 @@ int parse_dyldhook_jbinfo(char **jbRootPathOut, char **bootUUIDOut, char **sandb
 	return 0;
 }
 
+static _Atomic int gSystemhookLogCount = 0;
+
+static bool systemhook_path_is_interesting(const char *path)
+{
+	if (!path || !path[0]) return false;
+	return strstr(path, "Sileo") != NULL ||
+		strstr(path, "Zebra") != NULL ||
+		strstr(path, "SpringBoard") != NULL ||
+		strstr(path, "xpcproxy") != NULL ||
+		strstr(path, "Dopamine") != NULL ||
+		strstr(path, "dopamine") != NULL ||
+		strstr(path, "hookd") != NULL ||
+		strstr(path, "jbctl") != NULL ||
+		strstr(path, "debugserver") != NULL ||
+		strstr(path, "lsd") != NULL ||
+		strstr(path, "cfprefsd") != NULL;
+}
+
+static bool systemhook_should_log(void)
+{
+	if (systemhook_path_is_interesting(gExecutablePath)) return true;
+	return atomic_fetch_add(&gSystemhookLogCount, 1) < 100;
+}
+
 __attribute__((constructor)) static void initializer(void)
 {
+	load_executable_path();
+
 	// Under normal circumstances, dyldhook will have already handled the check-in, so get the check-in information from the __jbinfo section
 	// For more information on the check-in process, check the comments in dyldhook
-	if (parse_dyldhook_jbinfo(&JB_RootPath, &JB_BootUUID, &JB_SandboxExtensions, &gFullyDebugged) != 0) {
+	int jbInfoResult = parse_dyldhook_jbinfo(&JB_RootPath, &JB_BootUUID, &JB_SandboxExtensions, &gFullyDebugged);
+	int fallbackCheckinResult = -999;
+	if (jbInfoResult != 0) {
 		// If under any circumstances dyldhook has *not* performed a check-in, do it now
 		// This code path is taken inside xpcproxy on iOS 16, because launchd apparently no longer passes it a bootstrap port
-		if (jbclient_process_checkin(&JB_RootPath, &JB_BootUUID, &JB_SandboxExtensions, &gFullyDebugged, NULL) == 0) {
+		fallbackCheckinResult = jbclient_process_checkin(&JB_RootPath, &JB_BootUUID, &JB_SandboxExtensions, &gFullyDebugged, NULL);
+		if (fallbackCheckinResult == 0) {
 			consume_tokenized_sandbox_extensions(JB_SandboxExtensions);
 		}
 		else {
+			jbdiag_log("dopamine-systemhook",
+				"initializer pid=%d path=%s BAILOUT dyldhook=%d fallbackCheckin=%d fullyDebugged=%d",
+				getpid(), gExecutablePath[0] ? gExecutablePath : "(unknown)", jbInfoResult, fallbackCheckinResult, gFullyDebugged);
 			// If neither dyldhook nor systemhook managed to perform the check-in, something is very wrong and the best thing we can do is bail out
 			// Should realistically never happen though
 			return;
 		}
+	}
+
+	bool shouldLog = systemhook_should_log();
+	if (shouldLog) {
+		jbdiag_log("dopamine-systemhook",
+			"initializer pid=%d path=%s checkin=%s dyldhook=%d fallback=%d fullyDebugged=%d root=%s",
+			getpid(), gExecutablePath[0] ? gExecutablePath : "(unknown)",
+			jbInfoResult == 0 ? "dyldhook" : "fallback",
+			jbInfoResult, fallbackCheckinResult, gFullyDebugged, JB_RootPath ? JB_RootPath : "(null)");
 	}
 
 	// Unset DYLD_INSERT_LIBRARIES, but only if systemhook itself is the only thing contained in it
@@ -395,17 +438,32 @@ __attribute__((constructor)) static void initializer(void)
 			hookd_send_msg = dyld_jbclient_mach_hookd_send_msg;
 		}
 
-		if (process_requires_hookd()) {
+		bool requiresHookd = process_requires_hookd();
+		if (requiresHookd) {
 			litehook_hook_memory = litehook_hook_memory_hookd;
-			litehook_hook_function(mach_vm_protect, mach_vm_protect_fixed);
+			kern_return_t machVpKr = litehook_hook_function(mach_vm_protect, mach_vm_protect_fixed);
 			init_hookd_external_support();
+			if (shouldLog) {
+				jbdiag_log("dopamine-systemhook",
+					"hookd setup pid=%d path=%s dyldSendMsg=%d requiresHookd=%d mach_vm_protect_hook_kr=%d",
+					getpid(), gExecutablePath[0] ? gExecutablePath : "(unknown)",
+					dyld_jbclient_mach_hookd_send_msg != NULL, requiresHookd, machVpKr);
+			}
+		}
+		else if (shouldLog) {
+			jbdiag_log("dopamine-systemhook", "hookd setup pid=%d path=%s dyldSendMsg=%d requiresHookd=0",
+				getpid(), gExecutablePath[0] ? gExecutablePath : "(unknown)", dyld_jbclient_mach_hookd_send_msg != NULL);
 		}
 	}
 
 	// Apply posix_spawn / execve hooks
 	if (__builtin_available(iOS 16.0, *)) {
-		litehook_hook_function(__posix_spawn, __posix_spawn_hook);
-		litehook_hook_function(__execve,      __execve_hook);
+		kern_return_t spawnHookKr = litehook_hook_function(__posix_spawn, __posix_spawn_hook);
+		kern_return_t execHookKr = litehook_hook_function(__execve, __execve_hook);
+		if (shouldLog) {
+			jbdiag_log("dopamine-systemhook", "spawn/exec hooks pid=%d path=%s __posix_spawn_kr=%d __execve_kr=%d",
+				getpid(), gExecutablePath[0] ? gExecutablePath : "(unknown)", spawnHookKr, execHookKr);
+		}
 	}
 	else {
 		// On iOS 15 there is a way to hook posix_spawn and execve without doing instruction replacements
@@ -422,7 +480,11 @@ __attribute__((constructor)) static void initializer(void)
 	// This makes it so that library validation is also bypassed if someone calls fcntl in userspace to attach a signature manually
 	void *dyld___fcntl = litehook_find_symbol(get_dyld_mach_header(), "___fcntl");
 	extern int __fcntl(int fd, int op, ... /* arg */ );
-	litehook_hook_function(__fcntl, dyld___fcntl);
+	kern_return_t fcntlHookKr = litehook_hook_function(__fcntl, dyld___fcntl);
+	if (shouldLog) {
+		jbdiag_log("dopamine-systemhook", "fcntl hook pid=%d path=%s dyld___fcntl=%p kr=%d",
+			getpid(), gExecutablePath[0] ? gExecutablePath : "(unknown)", dyld___fcntl, fcntlHookKr);
+	}
 
 	// Initialize stuff neccessary for sandbox_apply hook
 	gLibSandboxHandle = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_FIRST | RTLD_LOCAL | RTLD_LAZY);
