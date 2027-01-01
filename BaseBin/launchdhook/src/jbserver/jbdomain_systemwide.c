@@ -15,6 +15,7 @@
 #include <libjailbreak/primitives.h>
 #include <libjailbreak/codesign.h>
 #include <libjailbreak/txm.h>
+#include <libjailbreak/diaglog.h>
 
 bool gSystemwideDomainEnabled = true;
 void systemwide_domain_set_enabled(bool enabled)
@@ -110,13 +111,20 @@ int systemwide_trust_file(audit_token_t *processToken, int rfd, struct siginfo *
 		}
 	}
 
-	if (fd < 0) return -1;
+	if (fd < 0) {
+		jbdiag_log("dopamine-launchdhook", "systemwide_trust_file pid=%d open/dup failed fd=%d", pid, fd);
+		return -1;
+	}
+
+	char trustPath[MAXPATHLEN] = { 0 };
+	fcntl(fd, F_GETPATH, trustPath);
 
 	struct statfs fsb;
 	int fsr = fstatfs(fd, &fsb);
 	if (fsr == 0) {
 		// Anything on the rootfs or fakelib mount point can be ignored as it's guaranteed to already be in trustcache
 		if (!strcmp(fsb.f_mntonname, "/") || !strcmp(fsb.f_mntonname, "/usr/lib")) {
+			jbdiag_log("dopamine-launchdhook", "systemwide_trust_file pid=%d path=%s skipped mount=%s", pid, trustPath, fsb.f_mntonname);
 			close(fd);
 			return 0;
 		}
@@ -129,7 +137,8 @@ int systemwide_trust_file(audit_token_t *processToken, int rfd, struct siginfo *
 		char filePath[MAXPATHLEN];
 		const char *jbRoot = jbinfo(rootPath);
 		if (jbRoot && jbRoot[0] && fcntl(fd, F_GETPATH, filePath) == 0 && string_has_prefix(filePath, jbRoot)) {
-			csadhoc_fix_executable(filePath);
+			int csadhocResult = csadhoc_fix_executable(filePath);
+			jbdiag_log("dopamine-launchdhook", "systemwide_trust_file pid=%d path=%s csadhoc_fix=%d", pid, filePath, csadhocResult);
 		}
 	}
 
@@ -174,6 +183,8 @@ int systemwide_trust_file(audit_token_t *processToken, int rfd, struct siginfo *
 		free(sigInfos);
 	}
 	
+	jbdiag_log("dopamine-launchdhook", "systemwide_trust_file pid=%d path=%s sigCount=%u attach=%d result=%d",
+		pid, trustPath, sigInfoCount, attach, r);
 	close(fd);
 	return r;
 }
@@ -181,8 +192,12 @@ int systemwide_trust_file(audit_token_t *processToken, int rfd, struct siginfo *
 int systemwide_trust_file_by_path(const char *path)
 {
 	int fd = open(path, O_RDONLY);
-	if (fd < 0) return -1;
+	if (fd < 0) {
+		jbdiag_log("dopamine-launchdhook", "systemwide_trust_file_by_path open %s failed errno=%d", path ? path : "(null)", errno);
+		return -1;
+	}
 	int r = systemwide_trust_file(NULL, fd, NULL, 0, false);
+	jbdiag_log("dopamine-launchdhook", "systemwide_trust_file_by_path path=%s ret=%d", path ? path : "(null)", r);
 	close(fd);
 	return r;
 }
@@ -193,12 +208,14 @@ int systemwide_process_checkin(audit_token_t *processToken, char **rootPathOut, 
 	pid_t pid = audit_token_to_pid(*processToken);
 	char procPath[4*MAXPATHLEN];
 	if (proc_pidpath(pid, procPath, sizeof(procPath)) <= 0) {
+		jbdiag_log("dopamine-launchdhook", "systemwide_process_checkin pid=%d proc_pidpath failed", pid);
 		return -1;
 	}
 
 	// Find proc in kernelspace
 	uint64_t proc = proc_find(pid);
 	if (!proc) {
+		jbdiag_log("dopamine-launchdhook", "systemwide_process_checkin pid=%d path=%s proc_find failed", pid, procPath);
 		return -1;
 	}
 
@@ -234,6 +251,10 @@ int systemwide_process_checkin(audit_token_t *processToken, char **rootPathOut, 
 
 	// CS_ADHOC needs to be forced in dyld's fcntl hook on SPTM devices
 	*forceCSAdhocOut = (ksymbol(SPTMArgs) != 0);
+	jbdiag_log("dopamine-launchdhook",
+		"systemwide_process_checkin pid=%d path=%s proc=%#llx fullyDebugged=%d forceCSAdhoc=%d extensions=%s",
+		pid, procPath, proc, fullyDebugged, *forceCSAdhocOut,
+		*sandboxExtensionsOut ? "issued" : "null");
 
 	// Allow invalid pages
 	cs_allow_invalid(proc, fullyDebugged);
@@ -347,6 +368,7 @@ int systemwide_process_checkin(audit_token_t *processToken, char **rootPathOut, 
 		xpc_release(customTrustObj);
 	}
 
+	jbdiag_log("dopamine-launchdhook", "systemwide_process_checkin pid=%d path=%s complete ret=0", pid, procPath);
 	proc_rele(proc);
 	return 0;
 }
