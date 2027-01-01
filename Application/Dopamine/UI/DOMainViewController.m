@@ -200,8 +200,10 @@ extern char **environ;
     self.jailbreakBtn = [[DOJailbreakButton alloc] initWithAction: [UIAction actionWithTitle:jailbreakButtonTitle image:jailbreakButtonImage identifier:@"jailbreak" handler:^(__kindof UIAction * _Nonnull action) {
         // A second tap while the jailbreak runs blocks the main thread on the
         // jailbreak mutex until FrontBoard kills the app, and any death while
-        // the socket carrier is live panics the kernel. Block repeat taps.
-        self.jailbreakBtn.userInteractionEnabled = NO;
+        // the socket carrier is live panics the kernel. Block repeat taps on
+        // the button itself, but keep the container interactive so the
+        // package manager picker can receive touches.
+        self.jailbreakBtn.button.userInteractionEnabled = NO;
         [actionView hide];
         [self.jailbreakBtn expandButton: self.jailbreakButtonConstraints];
 
@@ -269,8 +271,10 @@ extern char **environ;
     // A locked screen suspends the app in the middle of the exploit.
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     // Block repeat taps here too so no entry point can leave the button
-    // live while the jailbreak thread holds its mutex.
-    self.jailbreakBtn.userInteractionEnabled = NO;
+    // live while the jailbreak thread holds its mutex. Do not disable the
+    // whole container: when no package manager is selected yet, the picker
+    // is displayed inside it while the jailbreak thread waits on the mutex.
+    self.jailbreakBtn.button.userInteractionEnabled = NO;
     DOJailbreaker *jailbreaker = [[DOJailbreaker alloc] init];
 
     [[DOUIManager sharedInstance] startLogCapture];
