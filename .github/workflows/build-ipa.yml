@@ -55,8 +55,9 @@ jobs:
         run: |
           set -e
           export THEOS="$GITHUB_WORKSPACE/theos"
-          make -C BaseBin -j"$(sysctl -n hw.logicalcpu)"
-          make -C Packages -j"$(sysctl -n hw.logicalcpu)"
+          export BUILD_STANDALONE=0
+          make -C BaseBin BUILD_STANDALONE=0 -j"$(sysctl -n hw.logicalcpu)"
+          make -C Packages BUILD_STANDALONE=0 -j"$(sysctl -n hw.logicalcpu)"
 
       - name: Build Dopamine.app (unsigned)
         run: |
