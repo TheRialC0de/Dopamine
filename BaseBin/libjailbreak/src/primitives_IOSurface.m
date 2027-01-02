@@ -7,6 +7,8 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <mach-o/dyld.h>
+#include <stdio.h>
+#include <unistd.h>
 
 uint64_t IOSurfaceRootUserClient_get_surfaceClientById(uint64_t rootUserClient, uint32_t surfaceId)
 {
@@ -143,12 +145,107 @@ static mach_port_t IOSurface_map_getSurfacePort(uint64_t magic, uint32_t cacheMo
 
 struct IOSurface_toCleanup {
 	uint64_t descriptor;
-	uint64_t origRanges;
+	uint64_t origRanges;       // raw qword at descriptor+0x60 before mapping
+	uint64_t rangesPtr;        // canonical pointer used for the original range list
+	uint64_t origRangesEntry0;
+	uint64_t origRangesEntry1;
+	uint64_t orig0x18;
+	uint64_t orig0x28;
+	uint64_t origLength0x50;
+	uint64_t orig0x70;
+	uint64_t orig0x90;
+	uint64_t fakeRangesKva;
+	uint64_t mappedPA;
+	uint64_t mappedSize;
 	uint64_t *fakeRangesUA;
+	uint8_t origFlags0x20;
+	uint8_t origWired0x88;
+	uint8_t usesFakeRanges;
 };
 
 struct IOSurface_toCleanup *cleanups = NULL;
 unsigned cleanupsCount = 0;
+
+static bool IOSurface_read_exact(uint64_t addr, void *data, size_t size)
+{
+	for (int attempt = 0; attempt < 3; attempt++) {
+		if (kreadbuf(addr, data, size) == 0) return true;
+		usleep(1000);
+	}
+	return false;
+}
+
+static bool IOSurface_restore_qword(uint64_t addr, uint64_t expected, const char *field, uint64_t owner)
+{
+	int wr = -1;
+	int rd = -1;
+	uint64_t observed = 0;
+	for (int attempt = 0; attempt < 4; attempt++) {
+		wr = kwrite64(addr, expected);
+		observed = 0;
+		rd = kreadbuf(addr, &observed, sizeof(observed));
+		if (wr == 0 && rd == 0 && observed == expected) {
+			return true;
+		}
+		usleep(1000);
+	}
+	NSLog(@"[IOSurfaceCleanup] FAIL owner=%#llx field=%s addr=%#llx want=%#llx got=%#llx wr=%d rd=%d",
+	      (unsigned long long)owner, field, (unsigned long long)addr,
+	      (unsigned long long)expected, (unsigned long long)observed, wr, rd);
+	fprintf(stderr, "[IOSurfaceCleanup] FAIL owner=%#llx field=%s addr=%#llx want=%#llx got=%#llx wr=%d rd=%d\n",
+	        (unsigned long long)owner, field, (unsigned long long)addr,
+	        (unsigned long long)expected, (unsigned long long)observed, wr, rd);
+	fflush(stderr);
+	return false;
+}
+
+static bool IOSurface_restore_byte(uint64_t addr, uint8_t expected, const char *field, uint64_t owner)
+{
+	int wr = -1;
+	int rd = -1;
+	uint8_t observed = 0;
+	for (int attempt = 0; attempt < 4; attempt++) {
+		wr = kwrite8(addr, expected);
+		observed = 0;
+		rd = kreadbuf(addr, &observed, sizeof(observed));
+		if (wr == 0 && rd == 0 && observed == expected) {
+			return true;
+		}
+		usleep(1000);
+	}
+	NSLog(@"[IOSurfaceCleanup] FAIL owner=%#llx field=%s addr=%#llx want=%#x got=%#x wr=%d rd=%d",
+	      (unsigned long long)owner, field, (unsigned long long)addr,
+	      expected, observed, wr, rd);
+	fprintf(stderr, "[IOSurfaceCleanup] FAIL owner=%#llx field=%s addr=%#llx want=%#x got=%#x wr=%d rd=%d\n",
+	        (unsigned long long)owner, field, (unsigned long long)addr,
+	        expected, observed, wr, rd);
+	fflush(stderr);
+	return false;
+}
+
+static bool IOSurface_restore_entry(struct IOSurface_toCleanup *entry)
+{
+	uint64_t desc = entry->descriptor;
+	bool ok = true;
+
+	// Put the range pointer back first: leaving it pointing at a PAPT alias of
+	// our malloc buffer makes the kernel free that buffer as an IOAddressRange
+	// kalloc element when the IOSurface is destroyed.
+	ok &= IOSurface_restore_qword(desc + 0x60, entry->origRanges, "ranges", desc);
+	ok &= IOSurface_restore_qword(desc + 0x50, entry->origLength0x50, "length", desc);
+	ok &= IOSurface_restore_qword(desc + 0x18, entry->orig0x18, "field_0x18", desc);
+	ok &= IOSurface_restore_qword(desc + 0x28, entry->orig0x28, "memRef", desc);
+	ok &= IOSurface_restore_qword(desc + 0x70, entry->orig0x70, "field_0x70", desc);
+	ok &= IOSurface_restore_qword(desc + 0x90, entry->orig0x90, "field_0x90", desc);
+	ok &= IOSurface_restore_byte(desc + 0x88, entry->origWired0x88, "wired", desc);
+	ok &= IOSurface_restore_byte(desc + 0x20, entry->origFlags0x20, "flags", desc);
+
+	if (!entry->usesFakeRanges && entry->rangesPtr != 0) {
+		ok &= IOSurface_restore_qword(entry->rangesPtr, entry->origRangesEntry0, "range0", entry->rangesPtr);
+		ok &= IOSurface_restore_qword(entry->rangesPtr + 8, entry->origRangesEntry1, "range1", entry->rangesPtr);
+	}
+	return ok;
+}
 
 int IOSurface_map_withCacheMode(uint64_t pa, uint64_t size, void **uaddr, uint32_t cacheMode)
 {
@@ -159,21 +256,68 @@ int IOSurface_map_withCacheMode(uint64_t pa, uint64_t size, void **uaddr, uint32
 	uint64_t desc = IOSurface_get_memoryDescriptor(surface);
 	uint64_t ranges = IOMemoryDescriptor_get_ranges(desc);
 
+	struct IOSurface_toCleanup entry = { 0 };
+	entry.descriptor = desc;
+	entry.rangesPtr = ranges;
+	entry.mappedPA = pa;
+	entry.mappedSize = size;
+
+	bool saved = true;
+	saved &= IOSurface_read_exact(desc + 0x18, &entry.orig0x18, sizeof(entry.orig0x18));
+	saved &= IOSurface_read_exact(desc + 0x20, &entry.origFlags0x20, sizeof(entry.origFlags0x20));
+	saved &= IOSurface_read_exact(desc + 0x28, &entry.orig0x28, sizeof(entry.orig0x28));
+	saved &= IOSurface_read_exact(desc + 0x50, &entry.origLength0x50, sizeof(entry.origLength0x50));
+	saved &= IOSurface_read_exact(desc + 0x60, &entry.origRanges, sizeof(entry.origRanges));
+	saved &= IOSurface_read_exact(desc + 0x70, &entry.orig0x70, sizeof(entry.orig0x70));
+	saved &= IOSurface_read_exact(desc + 0x88, &entry.origWired0x88, sizeof(entry.origWired0x88));
+	saved &= IOSurface_read_exact(desc + 0x90, &entry.orig0x90, sizeof(entry.orig0x90));
+	if (!saved) {
+		NSLog(@"[IOSurfaceMap] abort: failed to snapshot descriptor=%#llx pa=%#llx size=%#llx",
+		      (unsigned long long)desc, (unsigned long long)pa, (unsigned long long)size);
+		fprintf(stderr, "[IOSurfaceMap] abort: failed to snapshot descriptor=%#llx pa=%#llx size=%#llx\n",
+		        (unsigned long long)desc, (unsigned long long)pa, (unsigned long long)size);
+		fflush(stderr);
+		return -1;
+	}
+
 	if (gPrimitives.krwMinSafeReadSize > 0x10) {
 		// If the primitive we have cannot read <=0x10 bytes at a time, we need to create our own struct
 		// And later clean it up when we have a better primitive in IOSurface_map_cleanup
 		uint64_t *fakeRanges = malloc(2 * sizeof(uint64_t));
+		if (!fakeRanges) return -1;
 		fakeRanges[0] = pa;
 		fakeRanges[1] = size;
 
-		uint64_t fakeRanges_kva = phystokv(vtophys(ttep_self(), (uint64_t)fakeRanges));
-		IOMemoryDescriptor_set_ranges(desc, fakeRanges_kva);
-		cleanups = realloc(cleanups, ++cleanupsCount * sizeof(struct IOSurface_toCleanup));
-		cleanups[cleanupsCount-1].descriptor = desc;
-		cleanups[cleanupsCount-1].origRanges = ranges;
-		cleanups[cleanupsCount-1].fakeRangesUA = fakeRanges;
+		entry.fakeRangesUA = fakeRanges;
+		entry.fakeRangesKva = phystokv(vtophys(ttep_self(), (uint64_t)fakeRanges));
+		entry.usesFakeRanges = 1;
 	}
 	else {
+		if (ranges != 0) {
+			bool rangesSaved = true;
+			rangesSaved &= IOSurface_read_exact(ranges, &entry.origRangesEntry0, sizeof(entry.origRangesEntry0));
+			rangesSaved &= IOSurface_read_exact(ranges + 8, &entry.origRangesEntry1, sizeof(entry.origRangesEntry1));
+			if (!rangesSaved) {
+				NSLog(@"[IOSurfaceMap] abort: failed to snapshot range list=%#llx", (unsigned long long)ranges);
+				fprintf(stderr, "[IOSurfaceMap] abort: failed to snapshot range list=%#llx\n", (unsigned long long)ranges);
+				fflush(stderr);
+				return -1;
+			}
+		}
+	}
+
+	struct IOSurface_toCleanup *grown = realloc(cleanups, (cleanupsCount + 1) * sizeof(struct IOSurface_toCleanup));
+	if (!grown) {
+		if (entry.fakeRangesUA) free(entry.fakeRangesUA);
+		return -1;
+	}
+	cleanups = grown;
+	cleanups[cleanupsCount++] = entry;
+
+	if (entry.usesFakeRanges) {
+		IOMemoryDescriptor_set_ranges(desc, entry.fakeRangesKva);
+	}
+	else if (ranges != 0) {
 		kwrite64(ranges, pa);
 		kwrite64(ranges+8, size);
 	}
@@ -200,22 +344,54 @@ int IOSurface_map(uint64_t pa, uint64_t size, void **uaddr) {
 	return IOSurface_map_withCacheMode(pa, size, uaddr, 0);
 }
 
-void IOSurface_map_cleanup(void)
+int IOSurface_map_cleanup(void)
 {
-	if (cleanupsCount == 0) return;
+	if (cleanupsCount == 0) return 0;
 
-	for (unsigned i = 0; i < cleanupsCount; i++) {
-		uint64_t desc = cleanups[i].descriptor;
-		uint64_t origRanges = cleanups[i].origRanges;
-		uint64_t *fakeRangesUA = cleanups[i].fakeRangesUA;
+	unsigned total = cleanupsCount;
+	unsigned restored = 0;
+	unsigned failed = 0;
+	unsigned kept = 0;
 
-		IOMemoryDescriptor_set_ranges(desc, origRanges);
-		free(fakeRangesUA);
+	for (unsigned i = 0; i < total; i++) {
+		struct IOSurface_toCleanup entry = cleanups[i];
+		if (IOSurface_restore_entry(&entry)) {
+			if (entry.fakeRangesUA) {
+				free(entry.fakeRangesUA);
+			}
+			restored++;
+		}
+		else {
+			cleanups[kept++] = entry;
+			failed++;
+			NSLog(@"[IOSurfaceCleanup] keep idx=%u desc=%#llx origRanges=%#llx fake=%#llx pa=%#llx size=%#llx",
+			      i, (unsigned long long)entry.descriptor,
+			      (unsigned long long)entry.origRanges,
+			      (unsigned long long)entry.fakeRangesKva,
+			      (unsigned long long)entry.mappedPA,
+			      (unsigned long long)entry.mappedSize);
+			fprintf(stderr, "[IOSurfaceCleanup] keep idx=%u desc=%#llx origRanges=%#llx fake=%#llx pa=%#llx size=%#llx\n",
+			        i, (unsigned long long)entry.descriptor,
+			        (unsigned long long)entry.origRanges,
+			        (unsigned long long)entry.fakeRangesKva,
+			        (unsigned long long)entry.mappedPA,
+			        (unsigned long long)entry.mappedSize);
+			fflush(stderr);
+		}
 	}
 
-	free(cleanups);
-	cleanups = NULL;
-	cleanupsCount = 0;
+	cleanupsCount = kept;
+	if (cleanupsCount == 0) {
+		free(cleanups);
+		cleanups = NULL;
+	}
+
+	NSLog(@"[IOSurfaceCleanup] done total=%u restored=%u failed=%u remaining=%u",
+	      total, restored, failed, cleanupsCount);
+	fprintf(stderr, "[IOSurfaceCleanup] done total=%u restored=%u failed=%u remaining=%u\n",
+	        total, restored, failed, cleanupsCount);
+	fflush(stderr);
+	return (int)cleanupsCount;
 }
 
 static CFNumberRef CFNUM64(uint64_t value) {
